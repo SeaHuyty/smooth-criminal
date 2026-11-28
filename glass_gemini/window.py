@@ -9,7 +9,6 @@ from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
     QLabel,
-    QPushButton,
     QSizeGrip,
     QTextBrowser,
     QVBoxLayout,
@@ -19,7 +18,7 @@ from PySide6.QtWidgets import (
 from glass_gemini.config import AUTO_PROMPT, AUTO_SECONDS, GLASS_MODE, IS_WIN, OUTLINE
 from glass_gemini.gemini import GeminiSession
 from glass_gemini.styles import CHAT_CSS, STYLE
-from glass_gemini.widgets import InputBox, Outline, TitleBar, tool_button
+from glass_gemini.widgets import InputBox, Outline, TitleBar
 from glass_gemini.win32 import enable_acrylic, exclude_from_capture, set_topmost
 
 MD_EXT = ["fenced_code", "tables", "sane_lists", "nl2br"]
@@ -56,13 +55,16 @@ class GlassChat(QWidget):
         self.setWindowTitle("Glass Gemini")
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setStyleSheet(STYLE)
-        self.setMinimumSize(300, 320)
-        self.resize(420, 620)
+        self.setMinimumSize(300, 220)
+        self.resize(400, 420)
 
         self.blur_ok = False
         self.capture_hidden = False
         self.busy = False
+        self.shot_on = False  # attach screenshot to next message (Ctrl+Shift+S)
+        self.auto_on = False  # auto-send screenshots (Ctrl+Shift+A)
         self.last_fp: bytes | None = None  # fingerprint of the last auto screenshot
         self.messages: list[list] = []  # [role, text] (+ has_screenshot for user)
 
@@ -78,8 +80,9 @@ class GlassChat(QWidget):
         self._build_ui()
         QShortcut(QKeySequence("Esc"), self, self.hide)
         QShortcut(QKeySequence("Ctrl+L"), self, self.new_chat)
-        QShortcut(QKeySequence("Ctrl+Shift+S"), self, self.shot_btn.toggle)
-        QShortcut(QKeySequence("Ctrl+Shift+A"), self, self.auto_btn.toggle)
+        QShortcut(QKeySequence("Ctrl+Shift+S"), self, self.toggle_shot)
+        QShortcut(QKeySequence("Ctrl+Shift+A"), self, lambda: self.set_auto(not self.auto_on))
+        QShortcut(QKeySequence("Ctrl+Q"), self, QApplication.quit)
 
         self.render()
         self.place_default()
@@ -90,27 +93,9 @@ class GlassChat(QWidget):
         hb = QHBoxLayout(bar)
         hb.setContentsMargins(4, 0, 0, 0)
         hb.setSpacing(2)
-        title = QLabel(f"")
-        title.setObjectName("title")
-        self.pin_btn = tool_button("", "", checkable=True)
-        self.pin_btn.setChecked(True)
-        self.pin_btn.toggled.connect(self.set_pinned)
-        # One-shot: attach a screenshot to the next message, then turns itself off.
-        self.shot_btn = tool_button("📷", "Attach screenshot to next message (Ctrl+Shift+S)", checkable=True)
-        # Auto: screenshot + send every AUTO_SECONDS until turned off.
-        self.auto_btn = tool_button("⏱", f"Auto-send screenshot every {AUTO_SECONDS}s (Ctrl+Shift+A)",
-                                    checkable=True)
-        self.auto_btn.toggled.connect(self.set_auto)
-        new_btn = tool_button("⟲", "New chat (Ctrl+L)")
-        new_btn.clicked.connect(self.new_chat)
-        close_btn = tool_button("✕", "Quit", name="tb")
-        close_btn.setObjectName("close")
-        close_btn.setStyleSheet("QPushButton{background:transparent;border:none;border-radius:6px;"
-                                "padding:2px 8px;font-size:11pt;}")
-        close_btn.clicked.connect(QApplication.quit)
-        hb.addWidget(title, 1)
-        for b in (self.auto_btn, self.shot_btn, self.pin_btn, new_btn, close_btn):
-            hb.addWidget(b)
+        self.title = QLabel("")
+        self.title.setObjectName("title")
+        hb.addWidget(self.title, 1)
 
         # --- chat view
         self.view = QTextBrowser()
@@ -122,20 +107,9 @@ class GlassChat(QWidget):
         self.input.setPlaceholderText("(Enter to send, Shift+Enter for new line)")
         self.input.setFixedHeight(64)
         self.input.submitted.connect(self.send)
-        self.send_btn = QPushButton("➤")
-        self.send_btn.setObjectName("send")
-        self.send_btn.setCursor(Qt.PointingHandCursor)
-        self.send_btn.setFixedHeight(64)
-        self.send_btn.clicked.connect(self.send)
-        row = QHBoxLayout()
-        row.setSpacing(6)
-        row.addWidget(self.input, 1)
-        row.addWidget(self.send_btn)
 
-        grip_row = QHBoxLayout()
-        grip_row.setContentsMargins(0, 0, 0, 0)
-        grip_row.addStretch(1)
-        grip_row.addWidget(QSizeGrip(self))
+        # Resize grip floats over the bottom-right corner (no extra row below the input).
+        self.grip = QSizeGrip(self)
 
         # No background behind text, so outline it to stay readable on any page.
         if OUTLINE > 0:
@@ -143,17 +117,30 @@ class GlassChat(QWidget):
                 w.setGraphicsEffect(Outline(w))
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 6, 10, 2)
+        lay.setContentsMargins(10, 6, 10, 6)
         lay.setSpacing(6)
         lay.addWidget(bar)
         lay.addWidget(self.view, 1)
-        lay.addLayout(row)
-        lay.addLayout(grip_row)
+        lay.addWidget(self.input)
+        # Title bar only shows when auto / screenshot is on, so no empty space on top.
+        self.bar = bar
+        bar.hide()
 
     # ----- window behaviour
     def place_default(self) -> None:
         geo = QApplication.primaryScreen().availableGeometry()
-        self.move(geo.right() - self.width() - 24, geo.bottom() - self.height() - 24)
+        self.move(geo.right() - self.width() - 24, geo.center().y() - self.height() // 2)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        g = self.grip.sizeHint()
+        self.grip.move(self.width() - g.width(), self.height() - g.height())
+        self.grip.raise_()
+
+    def mousePressEvent(self, e):
+        # Drag the window by its edge (the title bar is usually hidden).
+        if e.button() == Qt.LeftButton:
+            self.windowHandle().startSystemMove()
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -161,7 +148,7 @@ class GlassChat(QWidget):
         # Keep this window out of screenshots so Gemini sees what's behind it.
         self.capture_hidden = exclude_from_capture(int(self.winId()))
         if IS_WIN:
-            set_topmost(int(self.winId()), self.pin_btn.isChecked())
+            set_topmost(int(self.winId()), True)
         self.update()
 
     def paintEvent(self, _):
@@ -174,27 +161,32 @@ class GlassChat(QWidget):
         p.setPen(QColor(255, 255, 255, 45))  # faint edge so you can find the window
         p.drawPath(path)
 
-    def set_pinned(self, on: bool) -> None:
-        if IS_WIN:
-            set_topmost(int(self.winId()), on)
-        else:
-            self.setWindowFlag(Qt.WindowStaysOnTopHint, on)
-            self.show()
-
     def toggle(self) -> None:
         if self.isVisible():
             self.hide()
         else:
-            self.show()
+            self.show()  # no activate / focus: keep typing in whatever app you were in
             self.raise_()
-            self.activateWindow()
-            self.input.setFocus()
+
+    def update_title(self) -> None:
+        flags = []
+        if self.auto_on:
+            flags.append(f"⏱ auto {AUTO_SECONDS}s")
+        if self.shot_on:
+            flags.append("📷 next msg")
+        self.title.setText("  ·  ".join(flags))
+        self.bar.setVisible(bool(flags))
+
+    def toggle_shot(self) -> None:
+        self.shot_on = not self.shot_on
+        self.update_title()
 
     # ----- chat
     def render(self) -> None:
         if not self.messages:
             self.view.setHtml(
-                '<p class="hint">Ctrl+Alt+G show/hide · Esc hide · Ctrl+L new chat · Ctrl+Shift+S screenshot · Ctrl+Shift+A auto'
+                '<p class="hint">Ctrl+Alt+G show/hide · Esc hide · Ctrl+L new chat · '
+                'Ctrl+Shift+S screenshot · Ctrl+Shift+A auto · Ctrl+Q quit'
             )
             return
         out = []
@@ -218,15 +210,15 @@ class GlassChat(QWidget):
         if not text or self.busy:
             return
         image = None
-        if self.shot_btn.isChecked():
-            self.shot_btn.setChecked(False)
+        if self.shot_on:
+            self.shot_on = False
+            self.update_title()
             image, _ = self.capture()
         self.input.clear()
         self._send(text, image)
 
     def _send(self, text: str, image: bytes | None, auto: bool = False) -> None:
         self.busy = True
-        self.send_btn.setEnabled(False)
         self.messages += [["user", text, image is not None, auto], ["ai", ""]]
         self.render()
         self.session.send(text, image)
@@ -243,6 +235,8 @@ class GlassChat(QWidget):
 
     # ----- auto mode
     def set_auto(self, on: bool) -> None:
+        self.auto_on = on
+        self.update_title()
         self.last_fp = None
         if on:
             self.auto_timer.start()
@@ -271,7 +265,6 @@ class GlassChat(QWidget):
 
     def on_finished(self) -> None:
         self.busy = False
-        self.send_btn.setEnabled(True)
         self.input.setFocus()
 
     def new_chat(self) -> None:

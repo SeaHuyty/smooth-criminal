@@ -22,12 +22,10 @@ GLASS_MODE = os.getenv("GLASS_MODE", "none").lower()
 OUTLINE = float(os.getenv("GLASS_OUTLINE", "0.6"))
 TINT = max(int(os.getenv("GLASS_TINT", "0x02201A18"), 16), 0x02000000)
 
-# Auto mode: screenshot + send every N seconds (skipped when the screen hasn't changed).
 AUTO_SECONDS = max(int(os.getenv("GLASS_AUTO_SECONDS", "15")), 5)
 AUTO_PROMPT = os.getenv(
     "GLASS_AUTO_PROMPT",
-    "This is the screenshot of my screen. Answer the question or solve the code problem if it's a code. Prefer short answers and use Markdown when it helps."
-    "Prefer short answers and use Markdown when it helps.",
+    "This is the screenshot of my screen. Answer the question or solve the code problem if it's a code. Prefer short answers and use Markdown when it helps.",
 )
 
 IS_WIN = sys.platform == "win32"
