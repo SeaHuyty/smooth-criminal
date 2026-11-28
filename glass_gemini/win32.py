@@ -5,7 +5,7 @@ import threading
 
 from PySide6.QtCore import QObject, Signal
 
-from glass_gemini.config import IS_WIN, TINT
+from glass_gemini.config import GLASS_MODE, IS_WIN, TINT
 
 if IS_WIN:
     from ctypes import wintypes
@@ -30,11 +30,12 @@ if IS_WIN:
 
 
 def enable_acrylic(hwnd: int) -> bool:
-    """Apply the Windows acrylic blur-behind effect. Returns True on success."""
+    """Apply the blur-behind effect chosen by GLASS_MODE. Returns True on success."""
     if not IS_WIN:
         return False
     try:
-        accent = ACCENT_POLICY(4, 2, TINT, 0)  # 4 = ACCENT_ENABLE_ACRYLICBLURBEHIND
+        state = 0 if GLASS_MODE == "none" else 4
+        accent = ACCENT_POLICY(state, 2, TINT, 0)
         data = WINCOMPATTRDATA(
             19,  # WCA_ACCENT_POLICY
             ctypes.cast(ctypes.pointer(accent), ctypes.c_void_p),

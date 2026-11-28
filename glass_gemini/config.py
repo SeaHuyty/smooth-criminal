@@ -17,7 +17,9 @@ SYSTEM_PROMPT = os.getenv(
     "You are a concise, helpful assistant shown in a small overlay window. "
     "Prefer short answers and use Markdown when it helps.",
 )
-# Acrylic tint, AABBGGRR. Lower alpha = more see-through.
-TINT = int(os.getenv("GLASS_TINT", "0x50201A18"), 16)
+
+GLASS_MODE = os.getenv("GLASS_MODE", "none").lower()
+OUTLINE = float(os.getenv("GLASS_OUTLINE", "0.6"))
+TINT = max(int(os.getenv("GLASS_TINT", "0x02201A18"), 16), 0x02000000)
 
 IS_WIN = sys.platform == "win32"

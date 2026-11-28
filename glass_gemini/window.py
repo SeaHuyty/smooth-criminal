@@ -16,10 +16,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from glass_gemini.config import IS_WIN
+from glass_gemini.config import GLASS_MODE, IS_WIN, OUTLINE
 from glass_gemini.gemini import GeminiSession
 from glass_gemini.styles import CHAT_CSS, STYLE
-from glass_gemini.widgets import InputBox, TitleBar, tool_button
+from glass_gemini.widgets import InputBox, Outline, TitleBar, tool_button
 from glass_gemini.win32 import enable_acrylic, exclude_from_capture, set_topmost
 
 MD_EXT = ["fenced_code", "tables", "sane_lists", "nl2br"]
@@ -115,6 +115,11 @@ class GlassChat(QWidget):
         grip_row.addStretch(1)
         grip_row.addWidget(QSizeGrip(self))
 
+        # No background behind text, so outline it to stay readable on any page.
+        if OUTLINE > 0:
+            for w in (bar, self.view, self.input):
+                w.setGraphicsEffect(Outline(w))
+
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 6, 10, 2)
         lay.setSpacing(6)
@@ -142,9 +147,9 @@ class GlassChat(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         path = QPainterPath()
         path.addRoundedRect(self.rect().adjusted(0, 0, -1, -1), 8, 8)
-        # Light sheen over acrylic; solid-ish fallback if blur is unavailable.
-        p.fillPath(path, QColor(30, 30, 44, 40 if self.blur_ok else 215))
-        p.setPen(QColor(255, 255, 255, 45))
+        clear = self.blur_ok or GLASS_MODE == "none"
+        p.fillPath(path, QColor(30, 30, 44, 1 if clear else 215))
+        p.setPen(QColor(255, 255, 255, 45))  # faint edge so you can find the window
         p.drawPath(path)
 
     def set_pinned(self, on: bool) -> None:

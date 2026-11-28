@@ -1,8 +1,45 @@
 """Small reusable widgets and the app icon."""
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QPointF, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap, QRadialGradient
-from PySide6.QtWidgets import QPlainTextEdit, QPushButton, QWidget
+from PySide6.QtWidgets import QGraphicsEffect, QPlainTextEdit, QPushButton, QWidget
+
+from glass_gemini.config import OUTLINE
+
+
+class Outline(QGraphicsEffect):
+    """Crisp black outline around whatever the widget draws (keeps text readable on any background).
+
+    Stamps a black silhouette of the widget at the 8 surrounding pixel offsets, then draws it on top.
+    """
+
+    def __init__(self, parent=None, width: float = OUTLINE):
+        super().__init__(parent)
+        self.width = width
+
+    def boundingRectFor(self, rect):
+        m = max(1, round(self.width + 0.5))
+        return rect.adjusted(-m, -m, m, m)
+
+    def draw(self, p):
+        src = self.sourcePixmap(Qt.LogicalCoordinates)
+        off = self.sourceBoundingRect(Qt.LogicalCoordinates).topLeft().toPoint()
+        sil = QPixmap(src.size())
+        sil.setDevicePixelRatio(src.devicePixelRatio())
+        sil.fill(Qt.transparent)
+        q = QPainter(sil)
+        q.drawPixmap(0, 0, src)
+        q.setCompositionMode(QPainter.CompositionMode_SourceIn)
+        q.fillRect(sil.rect(), Qt.black)
+        q.end()
+        # Fractional width: smooth transform blends the sub-pixel shift into a thinner edge.
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        w = self.width
+        for dx in (-w, 0, w):
+            for dy in (-w, 0, w):
+                if dx or dy:
+                    p.drawPixmap(QPointF(off.x() + dx, off.y() + dy), sil)
+        p.drawPixmap(off, src)
 
 
 class InputBox(QPlainTextEdit):
