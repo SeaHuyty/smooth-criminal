@@ -55,6 +55,32 @@ def set_topmost(hwnd: int, on: bool) -> None:
     user32.SetWindowPos(wintypes.HWND(hwnd), wintypes.HWND(-1 if on else -2), 0, 0, 0, 0, 0x0013)
 
 
+def disable_power_throttling() -> None:
+    """Opt this process out of Windows 11 EcoQoS / efficiency mode.
+
+    Windows throttles processes the user has never interacted with (timers coalesced,
+    threads parked on efficiency cores), which stalls auto mode until the overlay is
+    clicked once. Best-effort: silently ignored on older Windows.
+    """
+    if not IS_WIN:
+        return
+
+    class PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
+        _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG), ("StateMask", wintypes.ULONG)]
+
+    ProcessPowerThrottling = 4
+    EXECUTION_SPEED, IGNORE_TIMER_RESOLUTION = 0x1, 0x4
+    # ControlMask = which policies we manage; StateMask = 0 means "turn them off".
+    state = PROCESS_POWER_THROTTLING_STATE(1, EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION, 0)
+    current_process = wintypes.HANDLE(-1)  # GetCurrentProcess() pseudo-handle
+    try:
+        ctypes.windll.kernel32.SetProcessInformation(
+            current_process, ProcessPowerThrottling, ctypes.byref(state), ctypes.sizeof(state)
+        )
+    except Exception:
+        pass
+
+
 def exclude_from_capture(hwnd: int) -> bool:
     """Hide this window from screenshots / screen share (Win10 2004+). Returns True on success."""
     if not IS_WIN:
@@ -64,9 +90,10 @@ def exclude_from_capture(hwnd: int) -> bool:
 
 
 class HotkeyListener(QObject):
-    """Global Ctrl+Alt+G via RegisterHotKey on a background thread."""
+    """Global Ctrl+Alt+<key> hotkeys via RegisterHotKey on a background thread."""
 
-    pressed = Signal()
+    pressed = Signal()  # Ctrl+Alt+G: show / hide
+    auto_pressed = Signal()  # Ctrl+Alt+A: toggle auto screenshots
 
     def start(self) -> None:
         if IS_WIN:
@@ -74,10 +101,16 @@ class HotkeyListener(QObject):
 
     def _run(self) -> None:
         MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, WM_HOTKEY = 0x1, 0x2, 0x4000, 0x0312
-        if not user32.RegisterHotKey(None, 1, MOD_ALT | MOD_CONTROL | MOD_NOREPEAT, ord("G")):
-            print("Ctrl+Alt+G is already in use by another app; global hotkey disabled.")
+        signals = {1: ("G", self.pressed), 2: ("A", self.auto_pressed)}
+        active = {}
+        for hid, (key, sig) in signals.items():
+            if user32.RegisterHotKey(None, hid, MOD_ALT | MOD_CONTROL | MOD_NOREPEAT, ord(key)):
+                active[hid] = sig
+            else:
+                print(f"Ctrl+Alt+{key} is already in use by another app; that hotkey is disabled.")
+        if not active:
             return
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            if msg.message == WM_HOTKEY:
-                self.pressed.emit()
+            if msg.message == WM_HOTKEY and msg.wParam in active:
+                active[msg.wParam].emit()

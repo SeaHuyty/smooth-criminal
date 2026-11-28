@@ -1,10 +1,11 @@
 """The main glass chat window."""
 
 import html
+import time
 
 import markdown
 from PySide6.QtCore import QBuffer, QIODevice, Qt, QTimer
-from PySide6.QtGui import QColor, QCursor, QGuiApplication, QImage, QKeySequence, QPainter, QPainterPath, QShortcut
+from PySide6.QtGui import QColor, QCursor, QGuiApplication, QKeySequence, QPainter, QPainterPath, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -23,14 +24,11 @@ from glass_gemini.win32 import enable_acrylic, exclude_from_capture, set_topmost
 
 MD_EXT = ["fenced_code", "tables", "sane_lists", "nl2br"]
 SHOT_MAX_WIDTH = 1600  # downscale screenshots: faster upload, fewer tokens
+BUSY_TIMEOUT = 200  # s; > 2 x 90s HTTP timeout, so only truly hung requests get dropped
 
 
-FP_W, FP_H = 64, 36  # tiny grayscale thumbnail used to detect "screen changed"
-FP_THRESHOLD = 3.0  # mean per-pixel difference (0-255) that counts as a change
-
-
-def grab_screen() -> tuple[bytes, bytes]:
-    """JPEG of the monitor under the mouse cursor, plus a small fingerprint of it."""
+def grab_screen() -> bytes:
+    """JPEG of the monitor under the mouse cursor."""
     screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
     pm = screen.grabWindow(0)
     if pm.width() > SHOT_MAX_WIDTH:
@@ -38,15 +36,7 @@ def grab_screen() -> tuple[bytes, bytes]:
     buf = QBuffer()
     buf.open(QIODevice.WriteOnly)
     pm.save(buf, "JPG", 88)
-    thumb = pm.toImage().scaled(FP_W, FP_H).convertToFormat(QImage.Format_Grayscale8)
-    fp = b"".join(bytes(thumb.constScanLine(y))[:FP_W] for y in range(FP_H))
-    return bytes(buf.data()), fp
-
-
-def screen_changed(a: bytes | None, b: bytes) -> bool:
-    if a is None or len(a) != len(b):
-        return True
-    return sum(abs(x - y) for x, y in zip(a, b)) / len(b) > FP_THRESHOLD
+    return bytes(buf.data())
 
 
 class GlassChat(QWidget):
@@ -64,8 +54,7 @@ class GlassChat(QWidget):
         self.capture_hidden = False
         self.busy = False
         self.shot_on = False  # attach screenshot to next message (Ctrl+Shift+S)
-        self.auto_on = False  # auto-send screenshots (Ctrl+Shift+A)
-        self.last_fp: bytes | None = None  # fingerprint of the last auto screenshot
+        self.auto_on = False  # auto-send screenshots (Ctrl+Alt+A, global)
         self.messages: list[list] = []  # [role, text] (+ has_screenshot for user)
 
         self.session = GeminiSession(api_key)
@@ -73,7 +62,9 @@ class GlassChat(QWidget):
         self.session.failed.connect(self.on_failed)
         self.session.finished.connect(self.on_finished)
 
+        self.busy_since = 0.0  # monotonic time the current request started
         self.auto_timer = QTimer(self)
+        self.auto_timer.setTimerType(Qt.PreciseTimer)  # don't let Windows coalesce it away
         self.auto_timer.setInterval(AUTO_SECONDS * 1000)
         self.auto_timer.timeout.connect(self.auto_tick)
 
@@ -81,7 +72,6 @@ class GlassChat(QWidget):
         QShortcut(QKeySequence("Esc"), self, self.hide)
         QShortcut(QKeySequence("Ctrl+L"), self, self.new_chat)
         QShortcut(QKeySequence("Ctrl+Shift+S"), self, self.toggle_shot)
-        QShortcut(QKeySequence("Ctrl+Shift+A"), self, lambda: self.set_auto(not self.auto_on))
         QShortcut(QKeySequence("Ctrl+Q"), self, QApplication.quit)
 
         self.render()
@@ -122,7 +112,6 @@ class GlassChat(QWidget):
         lay.addWidget(bar)
         lay.addWidget(self.view, 1)
         lay.addWidget(self.input)
-        # Title bar only shows when auto / screenshot is on, so no empty space on top.
         self.bar = bar
         bar.hide()
 
@@ -186,7 +175,7 @@ class GlassChat(QWidget):
         if not self.messages:
             self.view.setHtml(
                 '<p class="hint">Ctrl+Alt+G show/hide · Esc hide · Ctrl+L new chat · '
-                'Ctrl+Shift+S screenshot · Ctrl+Shift+A auto · Ctrl+Q quit'
+                'Ctrl+Alt+A auto · Ctrl+Shift+S screenshot · Ctrl+Q quit'
             )
             return
         out = []
@@ -213,17 +202,18 @@ class GlassChat(QWidget):
         if self.shot_on:
             self.shot_on = False
             self.update_title()
-            image, _ = self.capture()
+            image = self.capture()
         self.input.clear()
         self._send(text, image)
 
     def _send(self, text: str, image: bytes | None, auto: bool = False) -> None:
         self.busy = True
+        self.busy_since = time.monotonic()
         self.messages += [["user", text, image is not None, auto], ["ai", ""]]
         self.render()
         self.session.send(text, image)
 
-    def capture(self) -> tuple[bytes, bytes]:
+    def capture(self) -> bytes:
         if not self.capture_hidden:
             # Older Windows: can't exclude ourselves, so hide briefly while grabbing.
             self.setWindowOpacity(0)
@@ -233,11 +223,13 @@ class GlassChat(QWidget):
         finally:
             self.setWindowOpacity(1)
 
-    # ----- auto mode
+    # ----- auto mode (global hotkey Ctrl+Alt+A, see win32.HotkeyListener)
+    def toggle_auto(self) -> None:
+        self.set_auto(not self.auto_on)
+
     def set_auto(self, on: bool) -> None:
         self.auto_on = on
         self.update_title()
-        self.last_fp = None
         if on:
             self.auto_timer.start()
             self.auto_tick()  # first shot right away
@@ -246,12 +238,10 @@ class GlassChat(QWidget):
 
     def auto_tick(self) -> None:
         if self.busy:
-            return  # previous reply still streaming; try again next tick
-        image, fp = self.capture()
-        if not screen_changed(self.last_fp, fp):
-            return  # same screen: skip, saves tokens
-        self.last_fp = fp
-        self._send(AUTO_PROMPT, image, auto=True)
+            if time.monotonic() - self.busy_since < BUSY_TIMEOUT:
+                return  # previous reply still streaming; try again next tick
+            self.busy = False  # request hung past the HTTP timeout: don't block auto forever
+        self._send(AUTO_PROMPT, self.capture(), auto=True)  # every tick, changed or not
 
     def on_chunk(self, s: str) -> None:
         self.messages[-1][1] += s
@@ -272,5 +262,4 @@ class GlassChat(QWidget):
             return
         self.session.reset()
         self.messages.clear()
-        self.last_fp = None
         self.render()

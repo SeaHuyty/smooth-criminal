@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QApplication, QInputDialog, QLineEdit, QMenu, QSys
 
 from glass_gemini.config import ENV_PATH
 from glass_gemini.widgets import make_icon
-from glass_gemini.win32 import HotkeyListener
+from glass_gemini.win32 import HotkeyListener, disable_power_throttling
 from glass_gemini.window import GlassChat
 
 
@@ -31,6 +31,7 @@ def get_api_key() -> str | None:
 
 
 def main() -> int:
+    disable_power_throttling()  # else auto mode stalls until the overlay is clicked once
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     icon = make_icon()
@@ -44,10 +45,11 @@ def main() -> int:
 
     hotkey = HotkeyListener()
     hotkey.pressed.connect(win.toggle)
+    hotkey.auto_pressed.connect(win.toggle_auto)
     hotkey.start()
 
     tray = QSystemTrayIcon(icon)
-    tray.setToolTip("Glass Gemini (Ctrl+Alt+G)")
+    tray.setToolTip("Glass Gemini (Ctrl+Alt+G show/hide, Ctrl+Alt+A auto)")
     menu = QMenu()
     show_act = QAction("Show / Hide", menu, triggered=win.toggle)
     quit_act = QAction("Quit", menu, triggered=app.quit)
