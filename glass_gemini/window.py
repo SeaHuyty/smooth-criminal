@@ -3,8 +3,8 @@
 import html
 
 import markdown
-from PySide6.QtCore import QBuffer, QIODevice, Qt
-from PySide6.QtGui import QColor, QCursor, QGuiApplication, QKeySequence, QPainter, QPainterPath, QShortcut
+from PySide6.QtCore import QBuffer, QIODevice, Qt, QTimer
+from PySide6.QtGui import QColor, QCursor, QGuiApplication, QImage, QKeySequence, QPainter, QPainterPath, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from glass_gemini.config import GLASS_MODE, IS_WIN, OUTLINE
+from glass_gemini.config import AUTO_PROMPT, AUTO_SECONDS, GLASS_MODE, IS_WIN, OUTLINE
 from glass_gemini.gemini import GeminiSession
 from glass_gemini.styles import CHAT_CSS, STYLE
 from glass_gemini.widgets import InputBox, Outline, TitleBar, tool_button
@@ -26,8 +26,12 @@ MD_EXT = ["fenced_code", "tables", "sane_lists", "nl2br"]
 SHOT_MAX_WIDTH = 1600  # downscale screenshots: faster upload, fewer tokens
 
 
-def grab_screen() -> bytes:
-    """JPEG of the monitor under the mouse cursor."""
+FP_W, FP_H = 64, 36  # tiny grayscale thumbnail used to detect "screen changed"
+FP_THRESHOLD = 3.0  # mean per-pixel difference (0-255) that counts as a change
+
+
+def grab_screen() -> tuple[bytes, bytes]:
+    """JPEG of the monitor under the mouse cursor, plus a small fingerprint of it."""
     screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
     pm = screen.grabWindow(0)
     if pm.width() > SHOT_MAX_WIDTH:
@@ -35,7 +39,15 @@ def grab_screen() -> bytes:
     buf = QBuffer()
     buf.open(QIODevice.WriteOnly)
     pm.save(buf, "JPG", 88)
-    return bytes(buf.data())
+    thumb = pm.toImage().scaled(FP_W, FP_H).convertToFormat(QImage.Format_Grayscale8)
+    fp = b"".join(bytes(thumb.constScanLine(y))[:FP_W] for y in range(FP_H))
+    return bytes(buf.data()), fp
+
+
+def screen_changed(a: bytes | None, b: bytes) -> bool:
+    if a is None or len(a) != len(b):
+        return True
+    return sum(abs(x - y) for x, y in zip(a, b)) / len(b) > FP_THRESHOLD
 
 
 class GlassChat(QWidget):
@@ -51,6 +63,7 @@ class GlassChat(QWidget):
         self.blur_ok = False
         self.capture_hidden = False
         self.busy = False
+        self.last_fp: bytes | None = None  # fingerprint of the last auto screenshot
         self.messages: list[list] = []  # [role, text] (+ has_screenshot for user)
 
         self.session = GeminiSession(api_key)
@@ -58,10 +71,15 @@ class GlassChat(QWidget):
         self.session.failed.connect(self.on_failed)
         self.session.finished.connect(self.on_finished)
 
+        self.auto_timer = QTimer(self)
+        self.auto_timer.setInterval(AUTO_SECONDS * 1000)
+        self.auto_timer.timeout.connect(self.auto_tick)
+
         self._build_ui()
         QShortcut(QKeySequence("Esc"), self, self.hide)
         QShortcut(QKeySequence("Ctrl+L"), self, self.new_chat)
         QShortcut(QKeySequence("Ctrl+Shift+S"), self, self.shot_btn.toggle)
+        QShortcut(QKeySequence("Ctrl+Shift+A"), self, self.auto_btn.toggle)
 
         self.render()
         self.place_default()
@@ -79,6 +97,10 @@ class GlassChat(QWidget):
         self.pin_btn.toggled.connect(self.set_pinned)
         # One-shot: attach a screenshot to the next message, then turns itself off.
         self.shot_btn = tool_button("📷", "Attach screenshot to next message (Ctrl+Shift+S)", checkable=True)
+        # Auto: screenshot + send every AUTO_SECONDS until turned off.
+        self.auto_btn = tool_button("⏱", f"Auto-send screenshot every {AUTO_SECONDS}s (Ctrl+Shift+A)",
+                                    checkable=True)
+        self.auto_btn.toggled.connect(self.set_auto)
         new_btn = tool_button("⟲", "New chat (Ctrl+L)")
         new_btn.clicked.connect(self.new_chat)
         close_btn = tool_button("✕", "Quit", name="tb")
@@ -87,7 +109,7 @@ class GlassChat(QWidget):
                                 "padding:2px 8px;font-size:11pt;}")
         close_btn.clicked.connect(QApplication.quit)
         hb.addWidget(title, 1)
-        for b in (self.shot_btn, self.pin_btn, new_btn, close_btn):
+        for b in (self.auto_btn, self.shot_btn, self.pin_btn, new_btn, close_btn):
             hb.addWidget(b)
 
         # --- chat view
@@ -172,13 +194,16 @@ class GlassChat(QWidget):
     def render(self) -> None:
         if not self.messages:
             self.view.setHtml(
-                '<p class="hint">Ctrl+Alt+G show/hide · Esc hide · Ctrl+L new chat · Ctrl+Shift+S screenshot'
+                '<p class="hint">Ctrl+Alt+G show/hide · Esc hide · Ctrl+L new chat · Ctrl+Shift+S screenshot · Ctrl+Shift+A auto'
             )
             return
         out = []
         for role, text, *extra in self.messages:
             if role == "user":
                 shot = '<p class="hint">🖼 screenshot attached</p>' if extra and extra[0] else ""
+                if len(extra) > 1 and extra[1]:  # auto turn: don't show the long prompt
+                    out.append(f'<p class="you">⏱ Auto</p>{shot}')
+                    continue
                 out.append(f'<p class="you">You</p>{shot}<div>{html.escape(text).replace(chr(10), "<br>")}</div>')
             elif role == "ai":
                 out.append('<p class="ai">Gemini</p>' + markdown.markdown(text or "…", extensions=MD_EXT))
@@ -195,20 +220,44 @@ class GlassChat(QWidget):
         image = None
         if self.shot_btn.isChecked():
             self.shot_btn.setChecked(False)
-            if not self.capture_hidden:
-                # Older Windows: can't exclude ourselves, so hide briefly while grabbing.
-                self.setWindowOpacity(0)
-                QApplication.processEvents()
-            try:
-                image = grab_screen()
-            finally:
-                self.setWindowOpacity(1)
+            image, _ = self.capture()
         self.input.clear()
+        self._send(text, image)
+
+    def _send(self, text: str, image: bytes | None, auto: bool = False) -> None:
         self.busy = True
         self.send_btn.setEnabled(False)
-        self.messages += [["user", text, image is not None], ["ai", ""]]
+        self.messages += [["user", text, image is not None, auto], ["ai", ""]]
         self.render()
         self.session.send(text, image)
+
+    def capture(self) -> tuple[bytes, bytes]:
+        if not self.capture_hidden:
+            # Older Windows: can't exclude ourselves, so hide briefly while grabbing.
+            self.setWindowOpacity(0)
+            QApplication.processEvents()
+        try:
+            return grab_screen()
+        finally:
+            self.setWindowOpacity(1)
+
+    # ----- auto mode
+    def set_auto(self, on: bool) -> None:
+        self.last_fp = None
+        if on:
+            self.auto_timer.start()
+            self.auto_tick()  # first shot right away
+        else:
+            self.auto_timer.stop()
+
+    def auto_tick(self) -> None:
+        if self.busy:
+            return  # previous reply still streaming; try again next tick
+        image, fp = self.capture()
+        if not screen_changed(self.last_fp, fp):
+            return  # same screen: skip, saves tokens
+        self.last_fp = fp
+        self._send(AUTO_PROMPT, image, auto=True)
 
     def on_chunk(self, s: str) -> None:
         self.messages[-1][1] += s
@@ -230,4 +279,5 @@ class GlassChat(QWidget):
             return
         self.session.reset()
         self.messages.clear()
+        self.last_fp = None
         self.render()

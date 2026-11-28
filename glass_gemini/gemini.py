@@ -31,7 +31,22 @@ class GeminiSession(QObject):
         # Gemini 3 models "think" before answering; default is high = slow first token.
         if THINKING:
             config.thinking_config = types.ThinkingConfig(thinking_level=THINKING)
+        self.config = config
         self.chat = self.client.chats.create(model=MODEL, config=config)
+
+    def _drop_old_images(self) -> None:
+        """Keep only the newest screenshot in history; every turn resends history, so
+        auto mode would otherwise upload every past screenshot again each time."""
+        history = self.chat.get_history()
+        image_turns = [i for i, c in enumerate(history) if any(p.inline_data for p in c.parts or [])]
+        if len(image_turns) <= 1:
+            return
+        for i in image_turns[:-1]:
+            history[i].parts = [
+                types.Part.from_text(text="[earlier screenshot]") if p.inline_data else p
+                for p in history[i].parts
+            ]
+        self.chat = self.client.chats.create(model=MODEL, config=self.config, history=history)
 
     def send(self, text: str, image: bytes | None = None) -> None:
         """Send text, optionally with a JPEG screenshot attached."""
@@ -45,6 +60,7 @@ class GeminiSession(QObject):
             for part in self.chat.send_message_stream(message):
                 if part.text:
                     self.chunk.emit(part.text)
+            self._drop_old_images()
         except Exception as e:  # network, quota, bad key, ...
             self.failed.emit(str(e))
         finally:
