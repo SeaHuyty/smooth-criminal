@@ -1,4 +1,4 @@
-"""Windows helpers: acrylic blur, always-on-top, global hotkey."""
+"""Windows helpers: acrylic blur, always-on-top, capture exclusion, global hotkey."""
 
 import ctypes
 import threading
@@ -52,6 +52,14 @@ def enable_acrylic(hwnd: int) -> bool:
 def set_topmost(hwnd: int, on: bool) -> None:
     # HWND_TOPMOST = -1, HWND_NOTOPMOST = -2; SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE
     user32.SetWindowPos(wintypes.HWND(hwnd), wintypes.HWND(-1 if on else -2), 0, 0, 0, 0, 0x0013)
+
+
+def exclude_from_capture(hwnd: int) -> bool:
+    """Hide this window from screenshots / screen share (Win10 2004+). Returns True on success."""
+    if not IS_WIN:
+        return False
+    WDA_EXCLUDEFROMCAPTURE = 0x11
+    return bool(user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), WDA_EXCLUDEFROMCAPTURE))
 
 
 class HotkeyListener(QObject):

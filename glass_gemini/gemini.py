@@ -33,12 +33,16 @@ class GeminiSession(QObject):
             config.thinking_config = types.ThinkingConfig(thinking_level=THINKING)
         self.chat = self.client.chats.create(model=MODEL, config=config)
 
-    def send(self, text: str) -> None:
-        threading.Thread(target=self._run, args=(text,), daemon=True).start()
+    def send(self, text: str, image: bytes | None = None) -> None:
+        """Send text, optionally with a JPEG screenshot attached."""
+        message = text
+        if image:
+            message = [types.Part.from_bytes(data=image, mime_type="image/jpeg"), text]
+        threading.Thread(target=self._run, args=(message,), daemon=True).start()
 
-    def _run(self, text: str) -> None:
+    def _run(self, message) -> None:
         try:
-            for part in self.chat.send_message_stream(text):
+            for part in self.chat.send_message_stream(message):
                 if part.text:
                     self.chunk.emit(part.text)
         except Exception as e:  # network, quota, bad key, ...

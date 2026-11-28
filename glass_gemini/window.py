@@ -3,8 +3,8 @@
 import html
 
 import markdown
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QKeySequence, QPainter, QPainterPath, QShortcut
+from PySide6.QtCore import QBuffer, QIODevice, Qt
+from PySide6.QtGui import QColor, QCursor, QGuiApplication, QKeySequence, QPainter, QPainterPath, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -20,9 +20,22 @@ from glass_gemini.config import IS_WIN
 from glass_gemini.gemini import GeminiSession
 from glass_gemini.styles import CHAT_CSS, STYLE
 from glass_gemini.widgets import InputBox, TitleBar, tool_button
-from glass_gemini.win32 import enable_acrylic, set_topmost
+from glass_gemini.win32 import enable_acrylic, exclude_from_capture, set_topmost
 
 MD_EXT = ["fenced_code", "tables", "sane_lists", "nl2br"]
+SHOT_MAX_WIDTH = 1600  # downscale screenshots: faster upload, fewer tokens
+
+
+def grab_screen() -> bytes:
+    """JPEG of the monitor under the mouse cursor."""
+    screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+    pm = screen.grabWindow(0)
+    if pm.width() > SHOT_MAX_WIDTH:
+        pm = pm.scaledToWidth(SHOT_MAX_WIDTH, Qt.SmoothTransformation)
+    buf = QBuffer()
+    buf.open(QIODevice.WriteOnly)
+    pm.save(buf, "JPG", 88)
+    return bytes(buf.data())
 
 
 class GlassChat(QWidget):
@@ -36,8 +49,9 @@ class GlassChat(QWidget):
         self.resize(420, 620)
 
         self.blur_ok = False
+        self.capture_hidden = False
         self.busy = False
-        self.messages: list[list[str]] = []  # [role, text]
+        self.messages: list[list] = []  # [role, text] (+ has_screenshot for user)
 
         self.session = GeminiSession(api_key)
         self.session.chunk.connect(self.on_chunk)
@@ -47,6 +61,7 @@ class GlassChat(QWidget):
         self._build_ui()
         QShortcut(QKeySequence("Esc"), self, self.hide)
         QShortcut(QKeySequence("Ctrl+L"), self, self.new_chat)
+        QShortcut(QKeySequence("Ctrl+Shift+S"), self, self.shot_btn.toggle)
 
         self.render()
         self.place_default()
@@ -62,6 +77,8 @@ class GlassChat(QWidget):
         self.pin_btn = tool_button("", "", checkable=True)
         self.pin_btn.setChecked(True)
         self.pin_btn.toggled.connect(self.set_pinned)
+        # One-shot: attach a screenshot to the next message, then turns itself off.
+        self.shot_btn = tool_button("📷", "Attach screenshot to next message (Ctrl+Shift+S)", checkable=True)
         new_btn = tool_button("⟲", "New chat (Ctrl+L)")
         new_btn.clicked.connect(self.new_chat)
         close_btn = tool_button("✕", "Quit", name="tb")
@@ -70,7 +87,7 @@ class GlassChat(QWidget):
                                 "padding:2px 8px;font-size:11pt;}")
         close_btn.clicked.connect(QApplication.quit)
         hb.addWidget(title, 1)
-        for b in (self.pin_btn, new_btn, close_btn):
+        for b in (self.shot_btn, self.pin_btn, new_btn, close_btn):
             hb.addWidget(b)
 
         # --- chat view
@@ -114,6 +131,8 @@ class GlassChat(QWidget):
     def showEvent(self, e):
         super().showEvent(e)
         self.blur_ok = enable_acrylic(int(self.winId()))
+        # Keep this window out of screenshots so Gemini sees what's behind it.
+        self.capture_hidden = exclude_from_capture(int(self.winId()))
         if IS_WIN:
             set_topmost(int(self.winId()), self.pin_btn.isChecked())
         self.update()
@@ -148,13 +167,14 @@ class GlassChat(QWidget):
     def render(self) -> None:
         if not self.messages:
             self.view.setHtml(
-                '<p class="hint">Ctrl+Alt+G show/hide · Esc hide · Ctrl+L new chat'
+                '<p class="hint">Ctrl+Alt+G show/hide · Esc hide · Ctrl+L new chat · Ctrl+Shift+S screenshot'
             )
             return
         out = []
-        for role, text in self.messages:
+        for role, text, *extra in self.messages:
             if role == "user":
-                out.append(f'<p class="you">You</p><div>{html.escape(text).replace(chr(10), "<br>")}</div>')
+                shot = '<p class="hint">🖼 screenshot attached</p>' if extra and extra[0] else ""
+                out.append(f'<p class="you">You</p>{shot}<div>{html.escape(text).replace(chr(10), "<br>")}</div>')
             elif role == "ai":
                 out.append('<p class="ai">Gemini</p>' + markdown.markdown(text or "…", extensions=MD_EXT))
             else:
@@ -167,12 +187,23 @@ class GlassChat(QWidget):
         text = self.input.toPlainText().strip()
         if not text or self.busy:
             return
+        image = None
+        if self.shot_btn.isChecked():
+            self.shot_btn.setChecked(False)
+            if not self.capture_hidden:
+                # Older Windows: can't exclude ourselves, so hide briefly while grabbing.
+                self.setWindowOpacity(0)
+                QApplication.processEvents()
+            try:
+                image = grab_screen()
+            finally:
+                self.setWindowOpacity(1)
         self.input.clear()
         self.busy = True
         self.send_btn.setEnabled(False)
-        self.messages += [["user", text], ["ai", ""]]
+        self.messages += [["user", text, image is not None], ["ai", ""]]
         self.render()
-        self.session.send(text)
+        self.session.send(text, image)
 
     def on_chunk(self, s: str) -> None:
         self.messages[-1][1] += s
